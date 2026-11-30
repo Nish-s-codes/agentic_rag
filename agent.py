@@ -5,12 +5,13 @@ from typing import TypedDict, List, Tuple
 
 from langgraph.graph import StateGraph, START, END
 from sentence_transformers import SentenceTransformer, CrossEncoder
-from qdrant_client import QdrantClient
+from fastembed import SparseTextEmbedding
+from qdrant_client import QdrantClient, models
 
 from llm import llm
 
 
-COLLECTION = "docs"
+COLLECTION = "docs_hybrid"
 SUMMARIES = "doc_summaries"
 PREFIX = "Represent this sentence for searching relevant passages: "
 MAX_RETRIES = 2
@@ -18,6 +19,8 @@ NOT_IN_LIBRARY = -8.0
 MIN_CHUNK_SCORE = 0.0
 HISTORY_TURNS = 3
 PER_QUERY = {1: 6, 2: 4, 3: 3}
+PREFETCH = 40        # candidates taken from each of dense and BM25 before fusion
+CANDIDATES = 20      # fused candidates sent to the reranker
 
 CHAT_RE = re.compile(
     r"^(hi|hello|hey|thanks|thank you|good (morning|afternoon|evening))[\s!.]*$"
@@ -29,7 +32,7 @@ SUMMARY_RE = re.compile(
     re.I,
 )
 ID_RE = re.compile(r"\d{4}\.\d{4,5}")
-CITE_RE = re.compile(r"([\w.\-]+\.pdf),\s*p\.?\s*(\d+)")
+CITE_RE = re.compile(r"([\w.\-]+?)(?:\.pdf)?,\s*p\.?\s*(\d+)")   # file name with or without .pdf
 FOLLOWUP_RE = re.compile(
     r"\b(it|its|they|them|their|this|that|these|those|he|she|above|previous|earlier|"
     r"same|former|latter|first|second|third|last|what about|how about)\b",
@@ -43,6 +46,7 @@ DATA_NOTE = (
 
 
 embedder = SentenceTransformer("BAAI/bge-small-en-v1.5")
+sparse_model = SparseTextEmbedding(model_name="Qdrant/bm25")
 client = QdrantClient(host="localhost", port=6333)
 reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
 
@@ -91,12 +95,39 @@ def doc_body(pl: dict) -> str:
     return parts[1].strip() if len(parts) > 1 else parts[0]
 
 
+def embed_query(text: str) -> List[float]:
+    return embedder.encode(PREFIX + text, normalize_embeddings=True).tolist()
+
+
 def doc_candidates(question: str, k: int = 5) -> List[dict]:
     if not client.collection_exists(SUMMARIES):
         return []
-    vec = embedder.encode(PREFIX + question, normalize_embeddings=True).tolist()
-    hits = client.query_points(SUMMARIES, query=vec, limit=k).points
+    hits = client.query_points(SUMMARIES, query=embed_query(question), limit=k).points
     return [h.payload for h in hits]
+
+
+def search_chunks(query: str, top_k: int) -> List[Tuple[float, dict]]:
+    """Hybrid search (dense + BM25, fused with RRF), then cross-encoder rerank."""
+    sv = next(iter(sparse_model.query_embed(query)))
+    hits = client.query_points(
+        COLLECTION,
+        prefetch=[
+            models.Prefetch(query=embed_query(query), using="dense", limit=PREFETCH),
+            models.Prefetch(
+                query=models.SparseVector(indices=sv.indices.tolist(), values=sv.values.tolist()),
+                using="sparse",
+                limit=PREFETCH,
+            ),
+        ],
+        query=models.FusionQuery(fusion=models.Fusion.RRF),
+        limit=CANDIDATES,
+    ).points
+    docs = [h.payload for h in hits]
+    if not docs:
+        return []
+    scores = reranker.predict([(query, d["text"]) for d in docs])
+    ranked = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)
+    return [(float(s), d) for s, d in ranked[:top_k]]
 
 
 def find_named_doc(question: str):
@@ -146,7 +177,7 @@ def route(state: State) -> str:
         print("[route] -> direct")
         return "direct"
 
-    if SUMMARY_RE.search(q) and find_named_doc(q):
+    if SUMMARY_RE.search(q) and len(q.split()) <= 12 and find_named_doc(q):
         print("[route] -> summary (named document)")
         return "summary"
 
@@ -219,17 +250,11 @@ def retrieve(state: State):
     sub_best = dict(state["sub_best"])
 
     for q, owner in zip(queries, owners):
-        vec = embedder.encode(PREFIX + q, normalize_embeddings=True).tolist()
-        hits = client.query_points(COLLECTION, query=vec, limit=20).points
-        docs = [h.payload for h in hits]
-
-        if not docs:
+        ranked = search_chunks(q, per_query)
+        if not ranked:
             continue
 
-        scores = reranker.predict([(q, d["text"]) for d in docs])
-        ranked = sorted(zip(scores, docs), key=lambda x: x[0], reverse=True)[:per_query]
-
-        sub_best[owner] = max(sub_best.get(owner, -99.0), float(ranked[0][0]))
+        sub_best[owner] = max(sub_best.get(owner, -99.0), ranked[0][0])
 
         for s, d in ranked:
             if s < MIN_CHUNK_SCORE:
@@ -240,7 +265,7 @@ def retrieve(state: State):
                 continue
 
             seen.add(key)
-            merged.append({**d, "score": float(s)})
+            merged.append({**d, "score": s})
             print(f"   {d['source']} p.{d['page']} rerank={s:.2f}")
 
     return {"docs": merged, "subs": subs, "sub_best": sub_best}
@@ -275,7 +300,8 @@ def grade(state: State):
 
     retryable = [s for s in missing if state["sub_best"].get(s, -99.0) >= NOT_IN_LIBRARY]
 
-    print(f"[grade] covered: {flags}")
+    best = {k: round(v, 1) for k, v in state["sub_best"].items()}
+    print(f"[grade] covered: {flags}  best scores: {best}")
 
     if missing and not retryable:
         print("[grade] missing parts look absent from the library, skipping retry")
@@ -319,9 +345,9 @@ def generate(state: State):
         "parts, answer each part separately. Be specific and include concrete mechanisms, "
         "numbers and results when the excerpts contain them. Do not state causes or "
         "mechanisms that the excerpts do not explicitly state. Cite every claim with its "
-        "source like (file.pdf, p.3), using the file name, never an excerpt number. For any "
-        "part the excerpts do not cover, say clearly that it is not in the documents "
-        "instead of guessing.\n\n"
+        "source like (file.pdf, p.3), using the exact file name including .pdf, never an "
+        "excerpt number. For any part the excerpts do not cover, say clearly that it is not "
+        "in the documents instead of guessing.\n\n"
         + missing_note
         + f"Excerpts:\n{format_docs(state['docs'])}\n\n"
         f"Question: {state['question']}"
@@ -410,7 +436,11 @@ app = g.compile()
 
 def cited_sources(answer: str, docs: List[dict]):
     available = {(d["source"], int(d["page"])) for d in docs}
-    cited = {(f, int(p)) for f, p in CITE_RE.findall(answer) if (f, int(p)) in available}
+    stems = {d["source"].removesuffix(".pdf"): d["source"] for d in docs}
+    cited = {
+        (stems[f], int(p)) for f, p in CITE_RE.findall(answer)
+        if f in stems and (stems[f], int(p)) in available
+    }
     if cited:
         return sorted(cited)
     return sorted({(d["source"], int(d["page"])) for d in docs if d.get("score", 0) > 0})
