@@ -1,205 +1,309 @@
-# Agentic RAG 
+# Agentic Hybrid RAG over PDF Libraries
 
-A question-answering agent for a local library of research-paper PDFs. It decides how to handle each message (chat, summary, library search, or general knowledge), splits multi-part questions, retrieves and reranks passages, checks whether they actually answer each part, retries with a rewritten query when they don't, and answers with page-level citations.
-
-Built with LangGraph, Qdrant, BGE embeddings and a cross-encoder reranker. The LLM is any OpenAI-compatible endpoint (Groq by default).
+A question-answering system for a local library of PDF documents (built with research papers in mind). It combines **hybrid retrieval** (dense + BM25), **cross-encoder reranking**, and a **LangGraph agent** that routes questions, splits multi-part questions, checks whether the retrieved evidence is good enough, retries with rewritten queries, and answers with page-level citations.
 
 ## Features
 
-- **Routing:** greetings and arithmetic, summary requests, library questions and out-of-library questions each take a different path.
-- **Named-document summaries:** "Summarize 2611.30891" or "Summarize the AeroJEPA paper" is resolved by file name or title keyword, without the LLM router.
-- **Query decomposition:** a question with several parts is split into at most 3 sub-questions, each searched separately.
-- **Two-stage retrieval:** vector search (top 20) followed by cross-encoder reranking.
-- **Per-part grading:** the grader marks each sub-question as covered or missing.
-- **Retry loop:** missing parts that look findable are rewritten and searched again, up to 2 times.
-- **Honest gaps:** parts that are not in the library are reported as such instead of guessed.
-- **Citations:** every claim is cited as `(file.pdf, p.N)`, and the sources list only shows pages the answer actually cites.
-- **Conversation memory:** follow-ups such as "What does it use that for?" are rewritten into standalone questions using the last 3 turns.
-- **Prompt-injection guard:** retrieved text is wrapped in `<excerpt>` tags and the model is told to treat it as data only.
-- **Resumable indexing:** ingestion and summarization skip files that are already done.
+- **Hybrid search**: `bge-small-en-v1.5` dense vectors plus BM25 sparse vectors in Qdrant, fused with Reciprocal Rank Fusion (RRF).
+- **Reranking**: a `ms-marco-MiniLM-L-6-v2` cross-encoder re-scores the fused candidates.
+- **Smart routing**: each message goes to one of five paths: chat, summary, docs (RAG), or general knowledge.
+- **Query decomposition**: multi-part questions are split into up to 3 sub-questions and searched separately.
+- **Self-correcting retrieval**: an LLM grader checks coverage per sub-question; uncovered parts are rewritten and retried (max 2 retries), unless reranker scores suggest the topic is simply not in the library.
+- **Honest answers**: parts not covered by the documents are explicitly reported as missing instead of guessed.
+- **Citations**: answers cite `(file.pdf, p.N)`, and the source list printed afterwards is verified against retrieved chunks.
+- **Conversation memory**: follow-up questions ("what about the second paper?") are rewritten into standalone questions.
+- **Prompt-injection hardening (soft)**: excerpts are wrapped in `<excerpt>` tags and the model is told to treat them as data only.
+- **Resumable, idempotent ingestion**: content hashing, deterministic chunk IDs, batch checkpoints, and stale chunk removal.
+- **Provider-agnostic LLM**: any OpenAI-compatible endpoint (defaults to Groq with `openai/gpt-oss-120b`).
 
 ## Architecture
 
-### System overview
+```mermaid
+flowchart LR
+    subgraph Offline["Offline indexing"]
+        P[("docs/*.pdf")] --> I["ingest.py"]
+        P --> S["summarize.py"]
+        I --> C[("Qdrant: docs_hybrid<br/>dense + sparse")]
+        S --> D[("Qdrant: doc_summaries<br/>dense")]
+    end
+
+    subgraph Online["Online querying"]
+        U([User]) --> A["Agent (LangGraph)"]
+        A <--> C
+        A <--> D
+        A <--> L["LLM (OpenAI-compatible)"]
+        A --> R([Answer + sources])
+    end
+```
+
+## Agent workflow
+
+```mermaid
+flowchart TD
+    Q([Question]) --> SA["standalone():<br/>resolve follow-up references"]
+    SA --> RT{"route()"}
+
+    RT -->|greeting / arithmetic| DIR["direct<br/>LLM answers"]
+    RT -->|summary of a named doc| SUM["summary<br/>return stored summary"]
+    RT -->|library unrelated| GEN["general<br/>LLM answer + disclaimer"]
+    RT -->|answerable from docs| RET["retrieve<br/>decompose, hybrid search, rerank"]
+
+    RET --> GR["grade<br/>which sub-questions are covered?"]
+    GR --> AG{"after_grade()"}
+    AG -->|"all covered, OR missing parts look absent, OR retries exhausted"| GENR["generate<br/>answer with citations"]
+    AG -->|"retryable gaps and retries left"| RW["rewrite<br/>new search queries"]
+    RW --> RET
+
+    DIR --> E([END])
+    SUM --> E
+    GEN --> E
+    GENR --> E
+```
+
+### Routing decision order
+
+```mermaid
+flowchart TD
+    A[Message] --> B{"Matches CHAT_RE?<br/>greeting / simple math"}
+    B -->|yes| DIRECT[direct]
+    B -->|no| C{"Looks like a summary request,<br/>12 words or fewer,<br/>and names a known doc?"}
+    C -->|yes| SUMMARY[summary]
+    C -->|no| D["Fetch 5 closest doc summaries"]
+    D --> E{Any summaries?}
+    E -->|no| DOCS[docs]
+    E -->|yes| F["LLM classifies:<br/>CHAT / SUMMARY / DOCS / GENERAL"]
+    F --> DIRECT
+    F --> SUMMARY
+    F --> DOCS
+    F --> GENERAL[general]
+```
+
+### Retrieval pipeline (per query)
 
 ```mermaid
 flowchart LR
-    PDFs["docs/*.pdf"] --> ING["ingest.py"]
-    PDFs --> SUM["summarize.py"]
-    ING -->|"chunks + vectors"| QD1[("Qdrant: docs")]
-    SUM -->|"title + summary + vector"| QD2[("Qdrant: doc_summaries")]
-    USER(["User"]) <--> AG["agent.py<br/>LangGraph agent"]
-    AG <--> QD1
-    AG <--> QD2
-    AG <--> LLM["llm.py<br/>OpenAI-compatible LLM"]
-    SUM --> LLM
+    Q[Query] --> DE["Dense embed<br/>(with BGE prefix)"]
+    Q --> SE["BM25 sparse embed"]
+    DE --> DS["Top 40 dense"]
+    SE --> SS["Top 40 BM25"]
+    DS --> RRF["RRF fusion<br/>keep 20"]
+    SS --> RRF
+    RRF --> CE["Cross-encoder rerank"]
+    CE --> TOP["Top-k chunks<br/>(6 / 4 / 3 depending on sub-question count)"]
 ```
 
-### Agent graph
+### Ingestion pipeline
 
 ```mermaid
 flowchart TD
-    START([Question]) --> MEM["standalone<br/>resolve follow-ups"]
-    MEM --> R{"route"}
-    R -->|"greeting / arithmetic"| D["direct"]
-    R -->|"summary request"| S["summary"]
-    R -->|"not in library"| GEN2["general<br/>labelled as not from library"]
-    R -->|"library question"| RET["retrieve"]
-    RET --> GR["grade<br/>per sub-question"]
-    GR --> AG{"after_grade"}
-    AG -->|"all covered, or only absent parts,<br/>or 2 retries used"| GE["generate"]
-    AG -->|"missing but retryable"| RW["rewrite"]
-    RW --> RET
-    GE --> END([Answer + sources])
-    D --> END
-    S --> END
-    GEN2 --> END
-```
-
-### Retrieval detail
-
-```mermaid
-flowchart TD
-    Q["Question"] --> DEC["decompose into 1 to 3 sub-questions"]
-    DEC --> E["embed each sub-question<br/>BGE + query prefix"]
-    E --> V["Qdrant vector search<br/>top 20 chunks"]
-    V --> RR["cross-encoder rerank"]
-    RR --> K["keep top 6 / 4 / 3<br/>for 1 / 2 / 3 sub-questions"]
-    K --> F{"score below 0?"}
-    F -->|"yes"| X["drop chunk"]
-    F -->|"no"| M["merge, de-duplicate"]
-    M --> G["grader"]
+    A["docs/*.pdf"] --> B{"Hash in manifest?"}
+    B -->|same hash| SKIP1[Skip: already ingested]
+    B -->|new name, same hash as another file| SKIP2[Skip: duplicate content]
+    B -->|new or changed| C["Parse pages (PyMuPDF)"]
+    C --> D["Split: 1000 chars, 200 overlap"]
+    D --> E{"is_noisy()?"}
+    E -->|"yes: chart labels, numbers, tiny lines"| X[Drop]
+    E -->|no| F["Deterministic chunk ID<br/>uuid5(source, page, text hash)"]
+    F --> G["Compare with IDs stored in Qdrant"]
+    G --> H["Embed new chunks in batches of 128<br/>dense + BM25, upsert (checkpoint)"]
+    G --> I["Delete stale chunks"]
+    H --> J["Record hash in manifest"]
+    I --> J
 ```
 
 ## Project structure
 
+> File names for the agent script are not fixed by the code; this README calls it `agent.py`. Rename as you like.
+
 ```
 .
-├── docs/            PDF library (you add the files)
-├── ingest.py        PDFs -> chunks -> embeddings -> Qdrant "docs"
-├── summarize.py     PDFs -> title + summary -> Qdrant "doc_summaries"
-├── agent.py         LangGraph agent and chat loop
-├── llm.py           LLM client configuration
-├── manifest.json    created by ingest.py (file hashes already indexed)
-├── summaries.json   created by summarize.py (files already summarized)
-└── .env             LLM_API_KEY and optional overrides
+├── agent.py             # LangGraph agent + CLI chat loop (retrieval, routing, generation)
+├── ingest.py            # PDF -> chunks -> dense + BM25 vectors -> Qdrant (docs_hybrid)
+├── summarize.py         # LLM title + summary per PDF -> Qdrant (doc_summaries)
+├── llm.py               # OpenAI-compatible chat model configuration
+├── docs/                # your PDFs (git-ignored)
+├── manifest_hybrid.json # ingestion state (git-ignored, auto-generated)
+├── summaries.json       # summarization state (git-ignored, auto-generated)
+├── .env                 # secrets (git-ignored)
+└── qdrant_storage/      # Qdrant data volume (git-ignored)
 ```
 
-## How each file works
-
-### `ingest.py`
-
-1. Reads every PDF in `docs/` with PyMuPDF, page by page.
-2. Splits each page into chunks of 1000 characters with 200 overlap.
-3. Embeds the chunks with `BAAI/bge-small-en-v1.5` (384 dimensions, cosine).
-4. Upserts them into the `docs` collection with payload `source`, `page` and `text`.
-5. Stores an MD5 hash per file in `manifest.json`, so unchanged files are skipped on later runs.
-
-Scanned PDFs with no extractable text are reported and skipped. A failure on one PDF does not stop the run. On a CPU-only machine, indexing the current library took about 15 minutes.
-
-### `summarize.py`
-
-1. Takes the first 4000 characters of each PDF.
-2. Asks the LLM for the title on the first line, then a 3-sentence summary (problem, method, main result).
-3. Embeds the result and stores it in `doc_summaries` with payload `source` and `summary`.
-4. Records finished files in `summaries.json` and pauses between calls to stay under API rate limits.
-
-The agent reads the title from the first line of the summary text.
-
-### `llm.py`
-
-Creates a `ChatOpenAI` client from environment variables. Any OpenAI-compatible provider works. Running `python llm.py` sends a test message.
-
-### `agent.py`
-
-| Part | What it does |
-|---|---|
-| `standalone` | Rewrites follow-ups into self-contained questions. Only calls the LLM when the message has reference words (it, that, second, ...) or is 3 words or fewer without a paper ID. |
-| `route` | Regex check for chat, then a named-document check for summary requests, then an LLM classifier (CHAT, SUMMARY, DOCS, GENERAL) that sees the closest document summaries. Unsure cases default to searching the library. |
-| `decompose` | Splits the question into up to 3 independent sub-questions. Falls back to the original question if parsing fails. |
-| `retrieve` | Vector search, rerank, keep the best chunks per sub-question, de-duplicate, and track the best score per sub-question. |
-| `grade` | One LLM call returns a true/false flag per sub-question. If the output cannot be parsed, it fails open and does not loop. |
-| `rewrite` | Rewrites only the missing, retryable sub-questions as short search queries. |
-| `generate` | Answers only from the excerpts, cites file and page, and states which parts are not in the documents. |
-| `cited_sources` | Lists only the (file, page) pairs the answer cites and that were actually retrieved. |
-
-### Tunable settings (top of `agent.py`)
-
-| Setting | Default | Meaning |
-|---|---|---|
-| `MAX_RETRIES` | 2 | Maximum rewrite-and-retrieve loops |
-| `NOT_IN_LIBRARY` | -8.0 | A sub-question whose best rerank score is below this is treated as absent and not retried |
-| `MIN_CHUNK_SCORE` | 0.0 | Chunks scoring below this never reach the grader or generator |
-| `HISTORY_TURNS` | 3 | Past exchanges used to resolve follow-ups |
-| `PER_QUERY` | `{1: 6, 2: 4, 3: 3}` | Chunks kept per sub-question after reranking |
-
-In the runs so far, relevant chunks scored roughly 4 to 7 on the reranker and irrelevant ones around -11.
-
-## Setup
-
-### Requirements
+## Prerequisites
 
 - Python 3.10+
-- Docker (for Qdrant)
-- An API key for an OpenAI-compatible LLM provider
+- Docker (for Qdrant), or any reachable Qdrant instance
+- An API key for an OpenAI-compatible LLM provider (Groq by default)
 
-### Install
-
-```bash
-pip install langgraph sentence-transformers qdrant-client pymupdf \
-            langchain-text-splitters langchain-openai python-dotenv
-```
-
-### Start Qdrant
+## Installation
 
 ```bash
-docker run -p 6333:6333 qdrant/qdrant
+git clone <your-repo-url>
+cd <your-repo>
+
+python -m venv .venv
+source .venv/bin/activate      # Windows: .venv\Scripts\activate
+
+pip install langgraph langchain-openai langchain-text-splitters \
+            sentence-transformers fastembed qdrant-client \
+            pymupdf python-dotenv
 ```
 
-### Configure the LLM
+Start Qdrant:
+
+```bash
+docker run -d --name qdrant -p 6333:6333 \
+  -v "$(pwd)/qdrant_storage:/qdrant/storage" qdrant/qdrant
+```
 
 Create a `.env` file:
 
-```
-LLM_API_KEY=your_key_here
+```env
+LLM_API_KEY=your_api_key_here
+# Optional overrides
 LLM_BASE_URL=https://api.groq.com/openai/v1
 LLM_MODEL=openai/gpt-oss-120b
 ```
 
-`LLM_BASE_URL` and `LLM_MODEL` are optional and default to the values above.
+Verify the LLM connection:
+
+```bash
+python llm.py
+```
 
 ## Usage
 
-Put your PDFs in `docs/`, then run these in order:
+### 1. Add PDFs
+
+Put your PDFs in `docs/`.
+
+### 2. Build the chunk index
 
 ```bash
 python ingest.py
+```
+
+Safe to re-run at any time. Unchanged files are skipped, changed files are updated incrementally, and an interrupted run resumes from the last saved batch.
+
+### 3. Build the document summaries
+
+```bash
 python summarize.py
+```
+
+This powers routing and "summarize paper X" requests. It sleeps 6 seconds between documents to respect free-tier rate limits. If you skip this step, the agent still works but routes everything non-chat to the document search path.
+
+### 4. Ask questions
+
+```bash
 python agent.py
 ```
 
-Re-run `ingest.py` and `summarize.py` whenever you add papers. Files that are already processed are skipped.
-
-Example session:
-
 ```
-Question (or 'quit'): Summarize the AeroJEPA paper
-[route] -> summary (named document)
+Question (or 'quit'): How does the paper on LoRA reduce trainable parameters, and how does it compare with adapters?
 
-Question (or 'quit'): What RMSE reduction did AeroJEPA get compared with PFGNet?
 [route] -> docs
-[retrieve] queries: [...]
-[grade] covered: [True]
-[generate]
+[retrieve] queries: ['How does LoRA reduce trainable parameters?', 'How does LoRA compare with adapters?']
+[grade] covered: [True, True]
+ANSWER:
+ ... (lorapaper.pdf, p.4) ...
+
+SOURCES:
+ - lorapaper.pdf p.4
+ - lorapaper.pdf p.7
 ```
 
-The console prints `[route]`, `[retrieve]`, `[grade]`, `[rewrite]` and `[generate]` lines with rerank scores, so you can see why an answer was or was not found. When a follow-up is rewritten, a `[context] interpreted as:` line shows the standalone question.
+Example message types:
 
-## Known limitations
+| You type | Route |
+|---|---|
+| `hello`, `2 + 2` | direct |
+| `summarize <paper name>` | summary (stored summary, no LLM call) |
+| `What loss function does X use?` | docs (retrieve, grade, generate) |
+| `Who won the 2018 World Cup?` | general (with a disclaimer) |
+| `and what about its limitations?` | rewritten using history, then routed |
 
-- Chart-heavy pages and figure captions are indexed as plain extracted text, so questions about values read off a plot may fail or return caption-level answers only.
-- Scanned PDFs without a text layer are skipped.
-- Retrieval is dense-only (no keyword or hybrid search), so exact numbers and rare identifiers can be harder to retrieve.
-- Summaries are generated from the first 4000 characters of each paper.
-- Generated answers can still over-interpret excerpts. Check important claims against the cited page.
-- Summary routing depends on `summarize.py` having been run.
+### Programmatic use
+
+```python
+from agent import run_turn
+
+history = []
+out = run_turn("What datasets were used in the BERT paper?", history)
+print(out["answer"], out["sources"])
+```
+
+## Configuration
+
+Tunables at the top of the agent script:
+
+| Constant | Default | Meaning |
+|---|---|---|
+| `MAX_RETRIES` | `2` | Max rewrite-and-retrieve loops |
+| `NOT_IN_LIBRARY` | `-8.0` | Reranker score below which a missing sub-question is treated as absent (no retry) |
+| `MIN_CHUNK_SCORE` | `0.0` | Minimum reranker score for a chunk to be kept as evidence |
+| `HISTORY_TURNS` | `3` | Past turns used to resolve follow-ups |
+| `PER_QUERY` | `{1: 6, 2: 4, 3: 3}` | Chunks kept per query, by number of sub-questions |
+| `PREFETCH` | `40` | Candidates from each of dense and BM25 before fusion |
+| `CANDIDATES` | `20` | Fused candidates sent to the reranker |
+
+Ingestion (`ingest.py`): `chunk_size=1000`, `chunk_overlap=200`, `BATCH=128`.
+
+## Tech stack
+
+| Component | Tool |
+|---|---|
+| Orchestration | LangGraph |
+| Vector DB | Qdrant (named dense + sparse vectors, RRF fusion) |
+| Dense embeddings | `BAAI/bge-small-en-v1.5` (384-dim) |
+| Sparse embeddings | `Qdrant/bm25` via FastEmbed |
+| Reranker | `cross-encoder/ms-marco-MiniLM-L-6-v2` |
+| PDF parsing | PyMuPDF |
+| Chunking | LangChain `RecursiveCharacterTextSplitter` |
+| LLM | Any OpenAI-compatible API (default: Groq, `gpt-oss-120b`) |
+
+## Limitations
+
+**Document handling**
+- **No OCR.** Scanned PDFs yield no text and are skipped with a "no text (scanned?)" message.
+- **Tables, figures and equations are weak.** PyMuPDF plain-text extraction loses structure, and `is_noisy()` deliberately drops number-heavy or short-line chunks, so some legitimate table or formula content is never indexed.
+- **Chunks are page-bound.** Text is split per page, so passages spanning a page break are cut and cross-page context is lost.
+- **English only.** Both embedding models and the BM25 setup are English-oriented.
+- **Deleted PDFs are not removed.** Removing a file from `docs/` does not delete its chunks or summary from Qdrant.
+
+**Summaries and routing**
+- Summaries use only the **first ~4,000 characters** of each PDF, so they reflect the abstract and introduction, not the whole paper. The prompt also assumes the document is a research paper.
+- `summarize.py` tracks files by name only. If a PDF changes, its summary is not regenerated unless you delete its entry from `summaries.json`.
+- Named-document detection (`find_named_doc`) is a substring match on the file name or the part of the title before a colon. Short or generic names can mis-trigger, and different phrasing will miss.
+- The summary route only fires for short queries (12 words or fewer) or when the LLM router picks it; it returns the stored summary rather than reading the full document.
+- Routing, grading and decomposition depend on the LLM following output formats. Malformed output falls back to safe defaults, but those defaults can reduce quality (for example, if the grader's JSON cannot be parsed, all parts are assumed covered and no retry happens).
+
+**Retrieval and answering**
+- `NOT_IN_LIBRARY = -8.0` and `MIN_CHUNK_SCORE = 0.0` are heuristics tied to the MS MARCO MiniLM score scale. If you change the reranker, retune them.
+- Decomposition is capped at 3 sub-questions, and each gets only 3 to 6 chunks, so very broad questions get shallow evidence.
+- Grading is LLM-judged on the retrieved text and can be wrong in either direction.
+- Citation verification only checks that a cited `(file, page)` was among retrieved chunks. It does not verify that the claim is actually supported. If no valid citation is found, the source list falls back to all positively-scored chunks.
+- Prompt-injection protection is a prompt-level mitigation only and is not a security guarantee.
+- There is no streaming; the full answer prints once the graph finishes.
+
+**Conversation and operations**
+- History is **in memory only** (lost on exit) and uses just the last 3 turns, with answers truncated to 300 characters.
+- Follow-up detection is regex-based (pronouns, "what about", very short messages). Some implicit follow-ups will not be rewritten.
+- The chat regex handles only simple arithmetic; anything more complex goes through the LLM.
+- Models are loaded at import time, so startup is slow and memory use is noticeable (three local models).
+- Free-tier LLM rate limits can cause slow summarization and occasional retries (the `ask()` helper uses exponential backoff, 3 tries).
+- Single-user, single-process CLI: no auth, no multi-tenant isolation, and Qdrant runs without an API key by default.
+- No automated tests or evaluation set are included, so retrieval quality changes are not measured.
+
+## Ideas for improvement
+
+- Add OCR (for example Tesseract or OCRmyPDF) for scanned PDFs.
+- Layout-aware parsing for tables and figures.
+- Streaming responses and a web UI (FastAPI, Streamlit or Gradio).
+- Persistent conversation memory.
+- Retrieval evaluation (hit rate, MRR) and answer faithfulness checks.
+- Sync step to remove deleted PDFs from Qdrant.
+- Regenerate summaries when a file's hash changes.
+- Sentence-level citation checking.
+
+## License
+MIT
