@@ -137,7 +137,7 @@ flowchart TD
 ## Installation
 
 ```bash
-git clone <your-repo-url>
+git clone <repo-url>
 cd <your-repo>
 
 python -m venv .venv
